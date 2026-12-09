@@ -1,0 +1,15 @@
+cmake_minimum_required(VERSION 3.20)
+project(EmbeddedCCPlusPractise LANGUAGES C CXX)
+
+include(cmake/LabCommon.cmake)
+
+add_subdirectory(labs/lab01-bits-registers)
+add_subdirectory(labs/lab02-memory-layout)
+add_subdirectory(labs/lab03-static-pool-allocator)
+add_subdirectory(labs/lab04-ring-buffer-spsc)
+add_subdirectory(labs/lab05-fsm-callbacks-errors)
+add_subdirectory(labs/lab06-sim-char-driver)
+add_subdirectory(labs/lab07-sim-irq-workqueue)
+add_subdirectory(labs/lab08-cpp-raii-embedded)
+add_subdirectory(labs/lab09-cpp-threads-sync)
+add_subdirectory(labs/lab10-performance-cache)

@@ -1,0 +1,52 @@
+{
+	"version": "0.2.0",
+	"configurations": [
+		{
+			"name": "Debug CMake lab target (gdb)",
+			"type": "cppdbg",
+			"request": "launch",
+			"program": "${command:cmake.launchTargetPath}",
+			"args": [],
+			"cwd": "${command:cmake.launchTargetDirectory}",
+			"stopAtEntry": false,
+			"externalConsole": false,
+			"MIMode": "gdb",
+			"miDebuggerPath": "gdb.exe",
+			"setupCommands": [
+				{ "description": "Pretty printing", "text": "-enable-pretty-printing", "ignoreFailures": true }
+			]
+		},
+		{
+			"name": "Debug C (gdb)",
+			"type": "cppdbg",
+			"request": "launch",
+			"program": "${fileDirname}\\${fileBasenameNoExtension}.exe",
+			"args": [],
+			"cwd": "${fileDirname}",
+			"stopAtEntry": false,
+			"externalConsole": false,
+			"MIMode": "gdb",
+			"miDebuggerPath": "gdb.exe",
+			"setupCommands": [
+				{ "description": "Pretty printing", "text": "-enable-pretty-printing", "ignoreFailures": true }
+			],
+			"preLaunchTask": "build C file (gcc)"
+		},
+		{
+			"name": "Debug C++ (gdb)",
+			"type": "cppdbg",
+			"request": "launch",
+			"program": "${fileDirname}\\${fileBasenameNoExtension}.exe",
+			"args": [],
+			"cwd": "${fileDirname}",
+			"stopAtEntry": false,
+			"externalConsole": false,
+			"MIMode": "gdb",
+			"miDebuggerPath": "gdb.exe",
+			"setupCommands": [
+				{ "description": "Pretty printing", "text": "-enable-pretty-printing", "ignoreFailures": true }
+			],
+			"preLaunchTask": "build C++ file (g++)"
+		}
+	]
+}
