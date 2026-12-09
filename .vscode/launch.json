@@ -14,7 +14,8 @@
 			"miDebuggerPath": "gdb.exe",
 			"setupCommands": [
 				{ "description": "Pretty printing", "text": "-enable-pretty-printing", "ignoreFailures": true }
-			]
+			],
+			"preLaunchTask": "cmake build (debug preset)"
 		},
 		{
 			"name": "Debug C (gdb)",

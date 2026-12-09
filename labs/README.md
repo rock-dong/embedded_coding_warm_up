@@ -30,8 +30,13 @@ Release (`-O2`) build for performance comparison: `cmake --preset release` then 
 
 ## Debug in VS Code Insiders
 1. Open `EmbeddedCCPlusPractise.code-workspace` in a normal window.
-2. In the CMake Tools status bar, set the preset to `debug` and pick the lab as the launch target.
-3. Set a breakpoint and run **Debug CMake lab target (gdb)** (F5).
+2. `Ctrl+Shift+P` -> **CMake: Select Configure Preset** -> `debug`.
+3. `Ctrl+Shift+P` -> **CMake: Set Build and Launch/Debug Target** -> pick the lab.
+4. Set a breakpoint and press F5, then choose **Debug CMake lab target (gdb)**.
+
+Do not use the editor's **Debug C/C++ File** button for the labs: it compiles only the open file and ignores CMake.
+
+Full guide with screenshots, watch expressions and troubleshooting: [docs/debugging-guide.md](../docs/debugging-guide.md).
 
 Target names are the folder name with underscores and no dash, for example `lab06_sim_char_driver`.
 
