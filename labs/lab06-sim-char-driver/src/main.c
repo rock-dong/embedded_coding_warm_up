@@ -1,3 +1,27 @@
+/*
+ * Lab 06 - simulated Linux character driver (user-space, kernel-API shaped)
+ *
+ * PURPOSE: teaches how a character driver is structured and why driver code must be defensive.
+ * A fake VFS dispatches open/read/write/ioctl/close through struct file_operations to the
+ * "mydev" driver (register_chrdev, device node, per-open session via private_data, intrusive
+ * list + container_of). Interview/stability/memory points: -errno returns, never trusting user
+ * pointers (copy_*_user -> -EFAULT), goto-unwind in init, zero leaks on every error path
+ * (kmem_live counter + fault injection), and no allocation on the read/write/ioctl hot path.
+ *
+ * DEMOS: [1] init with each kzalloc failing in turn and a busy major, [2] normal user app I/O,
+ * [3] error paths (bad pointers, bad fd, short write, ENOSPC, failed open), [4] unload while
+ * open then clean unload, [5] micro-benchmark of ioctl dispatch vs open+close.
+ *
+ * RUN (from repo root D:\EmbeddedCCPlusPractise):
+ *   cmake --preset debug
+ *   cmake --build --preset debug --target lab06_sim_char_driver
+ *   .\build\debug\labs\lab06-sim-char-driver\lab06_sim_char_driver.exe
+ * DEBUG: pick lab06_sim_char_driver in CMake Tools, F5 (gdb); break in mydev_write and watch
+ * *f, *(struct mydev_session *)f->private_data and g_dev.
+ *
+ * EXPECT: every line ends in "ok" or "clean" (never MISMATCH/LEAK), the benchmark prints
+ * timings that vary per run, and the last line is "ALL OK (0 failed checks)".
+ */
 #include <stdint.h>
 #include <stdio.h>
 #include <string.h>
@@ -7,7 +31,10 @@
 
 static int g_failures;
 
-/* Print the result and compare against the expected value. */
+/*
+ * Test helper: prints one result line and compares rc with the expected value. Negative
+ * values are shown as errno names via kstrerror(); mismatches are counted as failures.
+ */
 static void expect(const char *what, long long rc, long long want)
 {
     bool ok = (rc == want);
@@ -21,6 +48,10 @@ static void expect(const char *what, long long rc, long long want)
     }
 }
 
+/*
+ * Leak check: the kzalloc live counter must be back at base_live and the VFS node table and
+ * chrdev registry must be empty, i.e. a failed init/unload left nothing registered or allocated.
+ */
 static void expect_clean(const char *what, unsigned base_live)
 {
     bool ok = kmem_live() == base_live && vfs_node_count() == 0 && chrdev_count() == 0;
@@ -31,6 +62,12 @@ static void expect_clean(const char *what, unsigned base_live)
     }
 }
 
+/*
+ * Demo [1]: fault injection into mydev_init(). Makes the n-th kzalloc fail (n = 1..4, one per
+ * init step) and checks -ENOMEM plus a clean state, proving the goto-unwind frees in reverse
+ * order. Then a squatter driver holds the major so init must return -EBUSY. Ends with a
+ * successful init, which the following demos rely on.
+ */
 static void test_init_unwind(void)
 {
     printf("[1] driver init: fail each step, verify the unwind leaves nothing behind\n");
@@ -52,6 +89,13 @@ static void test_init_unwind(void)
     expect("init, no faults", mydev_init(), 0);
 }
 
+/*
+ * Demos [2] and [3]: the "user app" talking to /dev/mydev through the fake VFS (needs a loaded
+ * driver). [2] two opens get fds 0 and 1 with separate sessions, write/ioctl/read/EOF, and
+ * SETUPPER upper-cases later writes. [3] error paths: NULL/faulting user pointers -> -EFAULT,
+ * unknown ioctl -> -ENOTTY, bad fd, missing node, short write, full buffer -> -ENOSPC, and a
+ * failed driver open that must not leak. Inspect f->private_data and g_dev in the debugger.
+ */
 static void test_user_app(void)
 {
     printf("\n[2] user app: open/write/read/ioctl/close through the fake VFS\n");
@@ -79,6 +123,7 @@ static void test_user_app(void)
     printf("    data: \"%s\"\n", out);
     mydev_dump_sessions();
 
+    /* [3] continues with the same open fds (fd, fd2) and the data written above. */
     printf("\n[3] error paths\n");
     expect("write(NULL user ptr)", vfs_write(fd, NULL, 4), -K_EFAULT);
     kfault_uaccess(true);
@@ -104,6 +149,10 @@ static void test_user_app(void)
     expect("  no leak after failed open", (long long)(kmem_live() - live), 0);
 }
 
+/*
+ * Demo [4]: module unload. rmmod (mydev_exit) must fail with -EBUSY while a file is open and
+ * succeed after close; afterwards open fails with -ENODEV and everything must be released.
+ */
 static void test_unload(void)
 {
     printf("\n[4] unload while open, then clean unload\n");
@@ -116,6 +165,11 @@ static void test_unload(void)
     expect_clean("  final state", 0);
 }
 
+/*
+ * Demo [5]: micro-benchmark with timespec_get over N iterations. ioctl dispatch does no
+ * allocation, while open+close does kzalloc/list_add/list_del/kfree, so it is much slower.
+ * Numbers are coarse and vary per run, so they are not checked. Reloads and unloads the driver.
+ */
 static void bench(void)
 {
     printf("\n[5] cost of the dispatch path (no allocation in read/write/ioctl)\n");
@@ -145,6 +199,7 @@ static void bench(void)
     expect_clean("  leak check", 0);
 }
 
+/* Runs demos [1]..[5] in order and returns 0 only if every check passed (no leaks either). */
 int main(void)
 {
     printf("Lab 06: simulated Linux character driver (user space)\n\n");

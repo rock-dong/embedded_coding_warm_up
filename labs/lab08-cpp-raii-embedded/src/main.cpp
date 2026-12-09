@@ -1,5 +1,23 @@
-// Lab 08: embedded-style C++ (RAII, rule of 0/3/5, constexpr, no-heap containers).
-// Deliberately no throw/try/dynamic_cast/typeid so it also builds with -fno-exceptions -fno-rtti.
+/*
+ * Lab 08: embedded-style C++ (RAII, rule of 0/3/5, constexpr, no-heap containers).
+ *
+ * PURPOSE: shows how modern C++ gives deterministic resource handling without a heap or
+ * exceptions. Interview staples: RAII vs manual cleanup (stability: no leaked pins, locks or
+ * handles on early return), rule of 3/5/0 and noexcept moves (performance), constexpr tables
+ * in flash and static storage / placement new (memory), and proving a hot path never mallocs.
+ * Deliberately no throw/try/dynamic_cast/typeid so it also builds with -fno-exceptions -fno-rtti.
+ *
+ * DEMOS: 1 RAII GpioPin + ScopedLock, 2 unique_ptr with a custom deleter, 3 copy/move counters,
+ * 4 constexpr CRC-32, 5 StaticVector + InPlace (placement new), 6 allocation counter on a hot path.
+ *
+ * RUN / DEBUG: target lab08_cpp_raii_embedded, exe
+ *   build\debug\labs\lab08-cpp-raii-embedded\lab08_cpp_raii_embedded.exe
+ * Run it from the repo root D:\EmbeddedCCPlusPractise. In the debugger break in ~GpioPin,
+ * MoveBuffer(MoveBuffer&&) and operator new to see when each runs.
+ *
+ * EXPECTED OUTPUT: every CHECK prints [PASS] or [FAIL]; the last line is
+ * "ALL OK (0 failed checks)" and the exit code is 0 (1 if any check failed).
+ */
 #include <cstdint>
 #include <cstdio>
 #include <type_traits>
@@ -13,7 +31,9 @@
 
 using namespace lab08;
 
+/* Failed-check counter; main() turns it into the process exit code. */
 static int g_failures = 0;
+/* Prints [PASS]/[FAIL] with the expression text and counts failures (does not abort). */
 #define CHECK(cond)                                                      \
     do {                                                                 \
         const bool ok_ = (cond);                                         \
@@ -22,6 +42,12 @@ static int g_failures = 0;
     } while (0)
 
 // ---------------------------------------------------------------- 1. RAII
+/*
+ * RAII for hardware: GpioPin claims a pin in its constructor and drives it low and releases it in
+ * the destructor; a second claim of the same pin yields valid()==false instead of sharing it.
+ * Moving a pin transfers ownership without driving it low. ScopedLock nests on SimIrqMask:
+ * IRQs stay masked until the outermost lock dies (watch irq.depth in the debugger).
+ */
 static void demo_raii() {
     std::puts("== 1. RAII: GPIO pin and scoped lock ==");
     {
@@ -49,6 +75,10 @@ static void demo_raii() {
 }
 
 // ---------------------------------------------------------------- 2. unique_ptr + custom deleter
+/*
+ * Helper: opens a fake file, then returns early on error. Every return path (-1 open failed,
+ * -2 simulated error, fd on success) closes the handle through UniqueFile's deleter.
+ */
 static int use_file_early_exit(bool fail) {
     UniqueFile f(fake_open("/dev/ttyS0"));
     if (!f) return -1;
@@ -56,6 +86,12 @@ static int use_file_early_exit(bool fail) {
     return f->fd;
 }
 
+/*
+ * unique_ptr with a custom deleter wrapping a C-style open/close API: open and close counts must
+ * match on both paths, and the 4-slot pool shows that exhaustion (null handle) must be checked.
+ * Interview point: a stateless deleter keeps sizeof == one pointer; a function-pointer deleter
+ * stores the pointer and makes the unique_ptr larger.
+ */
 static void demo_unique_ptr() {
     std::puts("== 2. unique_ptr with custom deleter for a C handle ==");
     const int open0 = g_open_calls, close0 = g_close_calls;
@@ -76,8 +112,15 @@ static void demo_unique_ptr() {
 }
 
 // ---------------------------------------------------------------- 3. rule of 0/3/5
+/* Helper: takes a MoveBuffer by value, so the caller must std::move it in (move-only type). */
 static void sink_by_value(MoveBuffer b) { std::printf("  sink got %zu bytes\n", b.size()); }
 
+/*
+ * Rule of 3/5/0 with counters and real heap allocations: LegacyBuffer (no move) deep-copies even
+ * on std::move (2 copies, 3 destructors); MoveBuffer steals the pointer (1 allocation total, the
+ * moved-from objects are empty but valid). Frame needs no special members (rule of 0).
+ * The static_asserts pin the type traits at compile time; set breakpoints in the copy/move ctors.
+ */
 static void demo_rules() {
     std::puts("== 3. Rule of 3 / 5 / 0 with copy and move counters ==");
     std::printf("  heap allocations are real here: each buffer does new[]\n");
@@ -120,6 +163,11 @@ static void demo_rules() {
 }
 
 // ---------------------------------------------------------------- 4. constexpr
+/*
+ * constexpr CRC-32: the table and the checksum of "123456789" are computed by the compiler (the
+ * table lives in flash, no start-up cost); the same function also runs at run time on a frame.
+ * 0xCBF43926 is the standard CRC-32 check value.
+ */
 static void demo_constexpr() {
     std::puts("== 4. constexpr CRC-32 table (checked by static_assert in crc.hpp) ==");
     constexpr std::uint32_t kCheck = crc32("123456789", 9);  // evaluated at compile time
@@ -130,6 +178,7 @@ static void demo_constexpr() {
 }
 
 // ---------------------------------------------------------------- 5. static_vector and placement new
+/* Demo type that logs its constructor/destructor, so placement new and explicit destruction show. */
 struct Sensor {
     int id;
     explicit Sensor(int i) : id(i) { std::printf("  Sensor(%d) constructed\n", id); }
@@ -138,6 +187,12 @@ struct Sensor {
 
 static InPlace<Sensor> g_sensor_slot;  // static storage: no heap, no static-init-order surprises
 
+/*
+ * Fixed-capacity containers without the heap: StaticVector<uint16_t,4> rejects pushes 5 and 6
+ * (push_back returns false, get(4) is nullptr). InPlace<Sensor> builds the object with placement
+ * new inside its own aligned storage; a second emplace destroys the first Sensor before
+ * constructing the new one, and reset() runs the destructor explicitly.
+ */
 static void demo_containers() {
     std::puts("== 5. StaticVector and placement new ==");
     StaticVector<std::uint16_t, 4> v;
@@ -155,18 +210,25 @@ static void demo_containers() {
 }
 
 // ---------------------------------------------------------------- 6. hot path allocates nothing
+/* Hot path A: builds a 64-byte frame in a StaticVector (stack storage) and CRCs it: no heap. */
 static std::uint32_t hot_path_static(std::uint8_t seed) {
     StaticVector<std::uint8_t, 64> frame;
     for (std::uint8_t i = 0; i < 64; ++i) frame.push_back(static_cast<std::uint8_t>(seed + i));
     return crc32(frame.begin(), frame.size());
 }
 
+/* Hot path B: same frame and CRC as A (same value) but in a growing std::vector: allocates. */
 static std::uint32_t hot_path_heap(std::uint8_t seed) {
     std::vector<std::uint8_t> frame;  // grows: 1,2,4,... = several allocations per call
     for (std::uint8_t i = 0; i < 64; ++i) frame.push_back(static_cast<std::uint8_t>(seed + i));
     return crc32(frame.data(), frame.size());
 }
 
+/*
+ * Uses the global operator new/delete override via AllocProbe to count heap calls over 1000
+ * iterations of each hot path: the StaticVector path must show 0 allocations, the std::vector
+ * path many. Same idea catches surprise allocations in a real-time loop.
+ */
 static void demo_alloc_counter() {
     std::puts("== 6. Allocation counter: hot path must not use the heap ==");
     volatile std::uint32_t sink = 0;  // keeps the optimizer from deleting the loops
@@ -187,6 +249,7 @@ static void demo_alloc_counter() {
     std::printf("  program totals: %zu allocations, %zu frees\n", alloc::allocations(), alloc::deallocations());
 }
 
+/* Runs the six demos in order and returns 0 only if every CHECK passed. */
 int main() {
     demo_raii();
     demo_unique_ptr();

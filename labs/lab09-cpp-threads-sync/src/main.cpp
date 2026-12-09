@@ -1,4 +1,23 @@
-// Lab 09: std::thread synchronisation. Every demo is bounded and the program always terminates.
+/*
+ * Lab 09: std::thread synchronisation. Every demo is bounded and the program always terminates.
+ *
+ * PURPOSE: the core concurrency topics asked in embedded/RTOS interviews: producer/consumer with
+ * back-pressure and clean shutdown (stability, bounded RAM), a fixed thread pool, data races and
+ * what mutex/atomic/no-sharing cost (performance), lock-order deadlock and how to detect or avoid
+ * it, and release/acquire publication of plain data (memory ordering).
+ *
+ * DEMOS: 1 bounded BlockingQueue, 2 ThreadPool, 3 racy counter vs mutex vs atomic vs local merge,
+ * 4 deadlock via timed try_lock_for, fixed with std::scoped_lock, 5 release/acquire hand-off.
+ *
+ * RUN / DEBUG: target lab09_cpp_threads_sync, exe
+ *   build\debug\labs\lab09-cpp-threads-sync\lab09_cpp_threads_sync.exe
+ * Run it from the repo root D:\EmbeddedCCPlusPractise. In gdb use "info threads" and
+ * "thread apply all bt" to see where each thread waits.
+ *
+ * EXPECTED OUTPUT: [PASS]/[FAIL] lines per demo, a timing table in demo 3 (the racy variant
+ * usually loses updates; the others lose none) and a final "ALL OK (0 failed checks, N ms total)".
+ * Exit code 0 on success. Timings vary per machine and build type.
+ */
 #include <atomic>
 #include <chrono>
 #include <cstdio>
@@ -13,7 +32,9 @@
 using namespace lab09;
 using namespace std::chrono_literals;
 
+/* Failed-check counter; main() turns it into the process exit code. */
 static int g_failures = 0;
+/* Prints [PASS]/[FAIL] with the expression text and counts failures (does not abort). */
 #define CHECK(cond)                                                \
     do {                                                           \
         const bool ok_ = (cond);                                   \
@@ -22,6 +43,13 @@ static int g_failures = 0;
     } while (0)
 
 // ------------------------------------------------ 1. producer / consumer
+/*
+ * 2 producers push 1..5000 each into a queue of capacity 8 while 2 consumers pop: full queue
+ * blocks producers (back-pressure). After the producers join, close() lets consumers drain and
+ * exit (pop returns false). Sum and count must match exactly (no lost or duplicated items).
+ * Then pop_for on an empty queue times out after ~50 ms instead of hanging, and push after
+ * close() is refused.
+ */
 static void demo_producer_consumer() {
     std::puts("== 1. Producer/consumer on a bounded blocking queue ==");
     constexpr int kProducers = 2, kConsumers = 2, kItems = 5000;
@@ -61,6 +89,12 @@ static void demo_producer_consumer() {
 }
 
 // ------------------------------------------------ 2. thread pool
+/*
+ * Fixed pool of 4 workers (task queue capacity 16, so submit blocks when full) runs 200 CPU
+ * tasks; wait_idle() waits for completion. The per-worker counts show how work was spread
+ * (varies per run, the total must be 200). Leaving the scope drains and joins the workers,
+ * so no detached threads remain.
+ */
 static void demo_thread_pool() {
     std::puts("== 2. Fixed thread pool ==");
     constexpr unsigned kWorkers = 4;
@@ -94,6 +128,7 @@ static void demo_thread_pool() {
 // Runs body on n threads released at the same moment; returns elapsed ms.
 template <class Body>
 static double run_threads(unsigned n, Body body) {
+    /* spin on 'go' so all threads start the timed work together (acquire pairs with release) */
     std::atomic<bool> go{false};
     std::vector<std::thread> ts;
     for (unsigned i = 0; i < n; ++i)
@@ -107,6 +142,12 @@ static double run_threads(unsigned n, Body body) {
     return sw.ms();
 }
 
+/*
+ * 4 threads each increment a shared counter 1,000,000 times in four ways: plain volatile (data
+ * race, UB, loses updates), std::mutex, std::atomic fetch_add, and a thread-local sum merged
+ * once. The three correct variants must reach 4,000,000; compare their ms (a contended mutex
+ * is usually the slowest, local+merge the fastest). volatile is not a substitute for atomic.
+ */
 static void demo_counter_race() {
     std::puts("== 3. Shared counter: race vs mutex vs atomic ==");
     constexpr unsigned kThreads = 4;
@@ -152,6 +193,12 @@ static void demo_counter_race() {
 }
 
 // ------------------------------------------------ 4. deadlock: detect with timeout, fix with scoped_lock
+/*
+ * Part 1: T1 locks A then B, T2 locks B then A. After 100 ms each holds its first mutex, so the
+ * second try_lock_for(300 ms) times out on both: a lock-order-inversion deadlock turned into a
+ * detectable error (gave_up must be 2). Part 2: the same two mutexes taken with std::scoped_lock
+ * in opposite orders never deadlock; shared must reach 2 x 2000 = 4000.
+ */
 static void demo_deadlock() {
     std::puts("== 4. Deadlock: lock-order inversion ==");
     std::timed_mutex a, b;
@@ -193,6 +240,12 @@ static void demo_deadlock() {
 }
 
 // ------------------------------------------------ 5. memory_order release/acquire
+/*
+ * Ping-pong over 20000 rounds: the writer stores plain 'payload' then release-stores 'ready';
+ * the reader acquire-loads 'ready' and must see the matching payload (stale reads must be 0).
+ * Release/acquire is what makes the plain write visible; the reader acks so the writer does
+ * not overwrite early. Relaxed would be enough only for a pure statistics counter.
+ */
 static void demo_memory_order() {
     std::puts("== 5. atomic release/acquire publication ==");
     constexpr int kRounds = 20000;
@@ -219,6 +272,7 @@ static void demo_memory_order() {
     std::puts("  (relaxed would be enough for a pure statistics counter, but NOT for publishing data)");
 }
 
+/* Prints the hardware thread count, runs the five demos and returns 0 only if all CHECKs passed. */
 int main() {
     std::printf("hardware threads: %u\n", std::thread::hardware_concurrency());
     Stopwatch total;

@@ -1,3 +1,28 @@
+/*
+ * Lab 07 - simulated IRQ, workqueue, wait queue and locks (pthreads + C11 atomics)
+ *
+ * PURPOSE: teaches concurrency in drivers: why interrupt handling is split into a fast top
+ * half and a slow bottom half, and how shared data is protected. Interview/stability points:
+ * data races (volatile is not atomic), spinlock vs mutex vs atomic cost, workqueue coalescing,
+ * lost wake-ups, lock-free SPSC ring, clean shutdown without leaked threads. Memory: all
+ * storage is static, nothing is allocated in the interrupt path. Performance: ISR latency.
+ *
+ * DEMOS: [1] four threads increment a shared counter unprotected, then with spinlock, mutex
+ * and atomic. [2] a simulated sensor raises interrupts; sensor_isr (top half) copies the
+ * register into a ring and calls queue_work; sensor_bh (bottom half) drains the ring in a
+ * worker thread; main waits with wait_event_timeout, then checks counts, order and data.
+ *
+ * RUN (from repo root D:\EmbeddedCCPlusPractise):
+ *   cmake --preset debug
+ *   cmake --build --preset debug --target lab07_sim_irq_workqueue
+ *   .\build\debug\labs\lab07-sim-irq-workqueue\lab07_sim_irq_workqueue.exe
+ * DEBUG: pick lab07_sim_irq_workqueue in CMake Tools, F5 (gdb). Break in sensor_isr and
+ * sensor_bh, use the Threads view, watch g_sensor.ring.head/tail and g_sensor.work.pending.
+ *
+ * EXPECT: [1] unprotected counter loses updates and varies per run (may be exact by luck);
+ * spinlock/mutex/atomic are always exact. [2] processed + dropped == raised, "samples in
+ * order", latency lines (timing varies), no leaked threads, then "ALL OK (0 failed checks)".
+ */
 #include <inttypes.h>
 #include <stdio.h>
 
@@ -6,6 +31,7 @@
 
 static int g_failures;
 
+/* Test helper: prints one check line and counts a failure when the condition is false. */
 static void check(const char *what, bool ok)
 {
     printf("  check: %-52s %s\n", what, ok ? "ok" : "FAILED");
@@ -25,6 +51,11 @@ static atomic_ulong g_atomic;
 static spinlock_t g_spin = { ATOMIC_FLAG_INIT };
 static pthread_mutex_t g_mutex = PTHREAD_MUTEX_INITIALIZER;
 
+/*
+ * Thread body for part 1: increments the shared counter selected by *arg RACE_ITERS times.
+ * Only MODE_RACY is a data race (g_racy++ is a non-atomic read-modify-write); the other
+ * modes protect the same increment with a spinlock, a mutex or an atomic add.
+ */
 static void *race_main(void *arg)
 {
     enum race_mode mode = *(const enum race_mode *)arg;
@@ -51,6 +82,11 @@ static void *race_main(void *arg)
     return NULL;
 }
 
+/*
+ * Resets all counters, runs RACE_THREADS race_main threads in the given mode, joins them and
+ * returns the final counter value; *ms receives the elapsed wall time. Compare to
+ * RACE_THREADS * RACE_ITERS to see lost updates.
+ */
 static unsigned long run_race(enum race_mode mode, double *ms)
 {
     pthread_t th[RACE_THREADS];
@@ -70,6 +106,11 @@ static unsigned long run_race(enum race_mode mode, double *ms)
     return mode == MODE_RACY ? g_racy : mode == MODE_ATOMIC ? atomic_load(&g_atomic) : g_guarded;
 }
 
+/*
+ * Demo [1]: three runs of the unprotected counter (informational: lost updates vary, not
+ * checked), then spinlock, mutex and atomic, each of which must equal the expected total.
+ * Compare the ms columns for the cost of each primitive.
+ */
 static void demo_race(void)
 {
     static const char *const names[] = { "unprotected", "spinlock", "mutex", "atomic" };
@@ -91,11 +132,13 @@ static void demo_race(void)
 
 /* ---------- part 2: IRQ top half -> workqueue bottom half ---------- */
 
+/* Latency statistics in nanoseconds: min/max/sum and sample count (avg = total / n). */
 struct lat {
     uint64_t min, max, total;
     unsigned n;
 };
 
+/* Adds one latency sample; the first sample initialises min. */
 static void lat_add(struct lat *l, uint64_t v)
 {
     if (l->n == 0 || v < l->min) {
@@ -108,6 +151,7 @@ static void lat_add(struct lat *l, uint64_t v)
     l->n++;
 }
 
+/* Prints min/avg/max of a latency record in microseconds; prints nothing if it is empty. */
 static void lat_print(const char *name, const struct lat *l)
 {
     if (l->n == 0) {
@@ -117,6 +161,10 @@ static void lat_print(const char *name, const struct lat *l)
            (double)l->total / l->n / 1e3, (double)l->max / 1e3);
 }
 
+/*
+ * Per-device state of the simulated sensor: hardware model, SPSC ring between top and bottom
+ * half, work item + workqueue, wait queue for "bottom half caught up", and counters.
+ */
 struct sensor_dev {
     struct sim_hw hw;
     struct irq_ring ring;
@@ -133,7 +181,12 @@ struct sensor_dev {
 
 static struct sensor_dev g_sensor; /* static storage: nothing to allocate in the interrupt path */
 
-/* Top half: runs in "interrupt context". No printf, no malloc, no blocking, no heavy loops. */
+/*
+ * Top half: runs in "interrupt context". No printf, no malloc, no blocking, no heavy loops.
+ * Timestamps the interrupt, reads the "hardware" register, pushes a sample (a full ring is a
+ * counted drop, never a wait) and queues the bottom half. queue_work returning false means
+ * the work is already pending (coalescing), which is fine because the bottom half drains all.
+ */
 static irqreturn_t sensor_isr(int irq, void *dev_id)
 {
     (void)irq;
@@ -152,6 +205,7 @@ static irqreturn_t sensor_isr(int irq, void *dev_id)
     return IRQ_HANDLED;
 }
 
+/* Simulates expensive processing (fixed 20000-iteration mixing loop) that must not run in the ISR. */
 static uint32_t heavy_filter(uint32_t v)
 {
     uint32_t x = v;
@@ -162,7 +216,12 @@ static uint32_t heavy_filter(uint32_t v)
     return x;
 }
 
-/* Bottom half: runs in the worker thread, may be slow and may sleep. */
+/*
+ * Bottom half: runs in the worker thread, may be slow and may sleep. Drains the whole ring
+ * (work may have been coalesced), filters each sample, checks sequence order, records latency
+ * from hardware raise, and finally wakes the waiter in demo_irq. container_of recovers the
+ * device from the embedded work_struct.
+ */
 static void sensor_bh(struct work_struct *work)
 {
     struct sensor_dev *d = container_of(work, struct sensor_dev, work);
@@ -182,6 +241,13 @@ static void sensor_bh(struct work_struct *work)
     wake_up(&d->done_wq);
 }
 
+/*
+ * Demo [2]: sets up the ring, work item, wait queue, workqueue and IRQ line 0, starts the
+ * interrupt source (paced + burst interrupts), waits until processed + dropped covers all
+ * raised interrupts, then tears down in order (free_irq, flush, destroy). Checks counts,
+ * ordering, data sum (when nothing dropped) and that no interrupt is handled after free_irq.
+ * Latency numbers vary per run.
+ */
 static void demo_irq(void)
 {
     struct sensor_dev *d = &g_sensor;
@@ -204,6 +270,7 @@ static void demo_irq(void)
     wait_event_timeout(&d->done_wq, atomic_load(&d->processed) + atomic_load(&d->dropped) >= total, 5000, ok);
     check("bottom half caught up (wait_event)", ok);
 
+    /* free_irq first so no new interrupt queues work; then flush the pending work and join. */
     free_irq(0, d);
     flush_workqueue(&d->wq);
     unsigned runs = d->wq.executed;
@@ -227,6 +294,7 @@ static void demo_irq(void)
     check("no interrupt handled after free_irq", irq_dispatch(0) == IRQ_NONE);
 }
 
+/* Runs demos [1] and [2], verifies all worker threads were joined; returns 0 if all checks pass. */
 int main(void)
 {
     printf("Lab 07: simulated IRQ, workqueue, wait queue and locks\n\n");

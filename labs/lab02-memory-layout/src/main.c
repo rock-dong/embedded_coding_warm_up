@@ -1,3 +1,27 @@
+/*
+ * Lab 02 - Memory layout.
+ *
+ * Purpose: learn how data really sits in memory on a microcontroller: struct padding and
+ * alignment, which object lives in .data/.bss/.rodata/stack/heap (and what it costs in flash vs
+ * RAM), pointer arithmetic, dangling pointers and misaligned access. These decide RAM budget,
+ * stability (faults, undefined behaviour) and are staple interview topics.
+ *
+ * Demos in this file (one print_* function each, numbered 1-6 in the output):
+ *   1 layout       - sizeof/alignof/offsetof of a padded vs reordered struct.
+ *   2 regions      - addresses of objects from each memory region.
+ *   3 pointers     - pointer arithmetic, array-to-pointer decay, one-past-the-end.
+ *   4 scope        - dangling pointer after a block scope ends (never dereferenced).
+ *   5 raw bytes    - hex dump of a guarded buffer and of a uint32_t (endianness).
+ *   6 misalignment - safe unaligned loads instead of casting a byte pointer.
+ *
+ * Run / debug (target lab02_memory_layout), from the repo root D:\EmbeddedCCPlusPractise:
+ *   cmake --build --preset debug --target lab02_memory_layout
+ *   .\build\debug\labs\lab02-memory-layout\lab02_memory_layout.exe
+ *
+ * Expected output (exit code 0): sensor_bad_t size=32 vs sensor_good_t size=24 (8 bytes saved per
+ * element on a 64-bit host); addresses vary per run (ASLR). Debugger: watch arena, &word and
+ * sizeof(sensor_bad_t); open the Memory view at &arena[6] to see the 0x5A among 0xAA bytes.
+ */
 #include <inttypes.h>
 #include <stdalign.h>
 #include <stddef.h>
@@ -41,6 +65,11 @@ static char     g_big_bss[4096];               /* costs RAM but no flash image *
 
 #define PRINT_ADDR(label, ptr) printf("  %-22s %p\n", (label), (const void *)(ptr))
 
+/*
+ * Demo 1: prints size, alignment and member offsets of sensor_bad_t (32 bytes, padding after a, c
+ * and e) and sensor_good_t (24 bytes), then the RAM saved for 1000 elements (8000 bytes).
+ * Interview point: sizeof exceeds the sum of members because of padding; padding is uninitialised.
+ */
 static void print_layout(void)
 {
     printf("== 1. sizeof / alignof / offsetof ==\n");
@@ -58,6 +87,11 @@ static void print_layout(void)
     printf("  Padding bytes are uninitialised: memset the struct before memcmp/CRC/send.\n");
 }
 
+/*
+ * Demo 2: prints the address of a function, string literal, const table, .data and .bss globals,
+ * a function-static, a stack local and a malloc'd block to show the region each lives in.
+ * Interview point: .data costs flash AND RAM, .bss only RAM, .rodata only flash.
+ */
 static void print_regions(void)
 {
     static int s_local_static = 7;           /* .data, function scope */
@@ -80,12 +114,18 @@ static void print_regions(void)
     free(heap_var);
 }
 
+/* Helper for demo 3: takes the array as a parameter, so it is really just an 'int *'. */
 static void pointer_demo(const int *decayed)
 {
     /* Here the array has decayed: sizeof gives the pointer size, the length is lost. */
     printf("  inside callee: sizeof(decayed)=%zu (pointer, not array)\n", sizeof decayed);
 }
 
+/*
+ * Demo 3: sizeof(arr)=16 here but sizeof of the decayed pointer in pointer_demo is 8 (4 on a
+ * 32-bit MCU); p+1 advances by sizeof(int); p[2] == *(p+2) == 2[p]; a byte pointer sees arr[1]
+ * at +4. Interview point: one-past-the-end is a valid pointer, dereferencing it is not.
+ */
 static void print_pointers(void)
 {
     int arr[4] = {10, 20, 30, 40};
@@ -103,6 +143,11 @@ static void print_pointers(void)
     printf("  Never subtract/compare pointers from different objects: undefined behaviour.\n");
 }
 
+/*
+ * Demo 4: keeps a pointer to an inner-block local after the block ends. Only the stale address
+ * is printed, never the pointee (that would be undefined behaviour); the pointer is then NULLed.
+ * Interview point: returning/keeping the address of a local is a dangling-pointer bug.
+ */
 static void print_scope_lifetime(void)
 {
     int *saved = NULL;
@@ -122,7 +167,10 @@ static void print_scope_lifetime(void)
     printf("  Safe patterns: caller-provided buffer, static storage, or pool/heap with clear owner.\n");
 }
 
-/* Safe alternative to `return &local`: the caller owns the storage. */
+/*
+ * Safe alternative to `return &local`: the caller owns the storage. Formats milli-degrees as
+ * "-12.345 C" into out; returns the length, or -1 on bad arguments or truncation (never overflows).
+ */
 static int format_temp(char *out, size_t out_len, int milli_c)
 {
     if (out == NULL || out_len == 0u) {
@@ -132,6 +180,11 @@ static int format_temp(char *out, size_t out_len, int milli_c)
     return (n < 0 || (size_t)n >= out_len) ? -1 : n;
 }
 
+/*
+ * Demo 5: dumps a 16-byte local filled with 0xAA and one 0x5A marker (arena[6]) with neighbours,
+ * dumps a uint32_t 0x11223344 (bytes 44 33 22 11 on little-endian), and exercises format_temp
+ * with a big enough buffer (9 chars) and a too-small one (-1). Mirrors the debugger Memory view.
+ */
 static void print_bytes_demo(void)
 {
     /* Like staring at a uint8_t in the debugger memory view: a guard-surrounded local. */
@@ -154,6 +207,11 @@ static void print_bytes_demo(void)
            format_temp(tiny, sizeof tiny, 25000));
 }
 
+/*
+ * Demo 6: reads a 32-bit little-endian timestamp that starts at wire[3] (not 4-byte aligned) with
+ * a memcpy-based and a byte-wise loader; both give 0x12345678. Interview point: casting the byte
+ * pointer to uint32_t * is undefined, and packed structs hide the cost instead of removing it.
+ */
 static void print_misalignment(void)
 {
     uint8_t wire[WIRE_LEN + 4] = {0x01, 0x34, 0x12, 0x78, 0x56, 0x34, 0x12, 0, 0, 0, 0};
@@ -167,6 +225,10 @@ static void print_misalignment(void)
            "  packed members make every access slower or fault-prone and break taking addresses.\n");
 }
 
+/*
+ * Runs the six demos. The final line reads g_big_bss[0] into g_zeroed so the .bss objects are
+ * actually used; both are zero-initialised, so the exit code is 0.
+ */
 int main(void)
 {
     print_layout();

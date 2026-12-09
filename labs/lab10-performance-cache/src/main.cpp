@@ -1,4 +1,24 @@
-// Lab 10: measure, don't guess. Each demo compares variants that compute the SAME result.
+/*
+ * Lab 10: measure, don't guess. Each demo compares variants that compute the SAME result.
+ *
+ * PURPOSE: performance on real hardware is dominated by memory access patterns more than by
+ * instruction counts. The lab shows cache-line effects (row vs column, linear vs strided,
+ * AoS vs SoA), branch prediction, memcpy vs a hand loop, call overhead (inline / other TU /
+ * function pointer) and lookup table vs compute. Interview point: benchmark the optimized build
+ * you ship, check results are identical, and stop the optimizer deleting the work.
+ *
+ * DEMOS: seven groups, each timed with bench() (1 warm-up + 5 runs, min and median). All variants
+ * of a group must return the same checksum, otherwise the program reports a failure.
+ *
+ * RUN / DEBUG: target lab10_performance_cache, exe
+ *   build\debug\labs\lab10-performance-cache\lab10_performance_cache.exe
+ * Run it from the repo root D:\EmbeddedCCPlusPractise (about 3 s in debug). Compare with the
+ * release preset (-O2): inspect the assembly to see why some gaps vanish.
+ *
+ * EXPECTED OUTPUT: a "Build: ..." line, then a table of group / variant / min ms / median ms /
+ * speedup (vs the first row of the group; <1 means slower) and "ALL OK" with exit code 0.
+ * Cache-bound groups stay slow at any -O level; branch, copy and call gaps depend on -O.
+ */
 #include <algorithm>
 #include <array>
 #include <cstdint>
@@ -12,10 +32,14 @@
 
 using namespace lab10;
 
+/* All benchmark rows in run order (printed by print_table) and the failed-group counter. */
 static std::vector<Result> g_rows;
 static int g_failures = 0;
 
-// Records the group and verifies all variants agree (a fast wrong answer is worthless).
+/*
+ * Call after each group: compares every row's checksum with the group's first row (rows from
+ * first_row to the end). A mismatch bumps g_failures (a fast wrong answer is worthless).
+ */
 static void finish_group(std::size_t first_row) {
     bool same = true;
     for (std::size_t i = first_row + 1; i < g_rows.size(); ++i) same = same && g_rows[i].value == g_rows[first_row].value;
@@ -25,6 +49,7 @@ static void finish_group(std::size_t first_row) {
     }
 }
 
+/* Tiny xorshift32 PRNG (deterministic seed) used to fill the test data; updates s in place. */
 static std::uint32_t xorshift32(std::uint32_t& s) {
     s ^= s << 13;
     s ^= s >> 17;
@@ -32,9 +57,14 @@ static std::uint32_t xorshift32(std::uint32_t& s) {
     return s;
 }
 
+/* Stores one benchmark result (moved) in the global table. */
 static void add(Result r) { g_rows.push_back(std::move(r)); }
 
-// 1. Cache lines: C arrays are row-major, so walking down a column jumps a whole row each step.
+/*
+ * 1. Cache lines: C arrays are row-major, so walking down a column jumps a whole row each step.
+ * Sums the same 4096x4096 uint32 matrix by rows and by columns; the column walk touches a new
+ * cache line on every access and is much slower at any -O level.
+ */
 static void demo_2d() {
     constexpr std::size_t N = 4096;  // 64 MB of uint32: far larger than any cache
     std::vector<std::uint32_t> m(N * N);
@@ -57,11 +87,16 @@ static void demo_2d() {
     finish_group(first);
 }
 
-// 2. Data layout: summing one field of an AoS drags the other 7 fields through the cache.
+/* 2. Data layout: summing one field of an AoS drags the other 7 fields through the cache. */
 struct ParticleAoS {
     std::uint32_t x, y, z, vx, vy, vz, mass, life;  // 32 bytes: 2 particles per cache line
 };
 
+/*
+ * Sums only the x field of 1M particles, 8 passes: array-of-structs (32 B stride, half of each
+ * cache line is wasted) vs struct-of-arrays (x values contiguous). SoA moves less memory and is
+ * easier to vectorise; AoS wins when whole objects are accessed together.
+ */
 static void demo_aos_soa() {
     constexpr std::size_t N = 1u << 20;
     std::vector<ParticleAoS> aos(N);
@@ -87,7 +122,11 @@ static void demo_aos_soa() {
     finish_group(first);
 }
 
-// 3. Same number of loads; strided ones touch a new cache line each time (64 B = 16 ints).
+/*
+ * 3. Same number of loads; strided ones touch a new cache line each time (64 B = 16 ints).
+ * 1M loads x 16 passes from a 64 MB array, stride 1 vs stride 16: identical instruction count,
+ * the strided version is bound by memory/cache-line traffic.
+ */
 static void demo_stride() {
     constexpr std::size_t kSize = 1u << 24;  // 64 MB
     constexpr std::size_t kAccesses = 1u << 20;
@@ -110,8 +149,11 @@ static void demo_stride() {
     finish_group(first);
 }
 
-// 4. Branch prediction: identical work, but sorted data makes the branch predictable.
-// At -O2 the compiler may turn the branch into cmov/SIMD and erase the difference: check the assembly.
+/*
+ * 4. Branch prediction: identical work, but sorted data makes the branch predictable.
+ * At -O2 the compiler may turn the branch into cmov/SIMD and erase the difference: check the assembly.
+ * Sums bytes >= 128 over random vs sorted copies of the same data (same checksum).
+ */
 static void demo_branch() {
     constexpr std::size_t N = 1u << 20;
     std::vector<std::uint8_t> unsorted(N);
@@ -132,7 +174,11 @@ static void demo_branch() {
     finish_group(first);
 }
 
-// 5. Library vs hand-written copy. At -O2 GCC may recognise the loop and emit memcpy itself.
+/*
+ * 5. Library vs hand-written copy. At -O2 GCC may recognise the loop and emit memcpy itself.
+ * Copies 4 MB eight times with a byte loop vs memcpy; clobber() keeps each pass from being
+ * merged or removed. The checksum is three sampled bytes of the destination.
+ */
 static void demo_copy() {
     constexpr std::size_t N = 4u << 20;  // 4 MB
     std::vector<std::uint8_t> src(N), dst(N, 0);
@@ -159,9 +205,17 @@ static void demo_copy() {
     finish_group(first);
 }
 
-// 6. Call overhead: inlined vs cross-TU call vs indirect call. At -O0 nothing is inlined, so the gap mostly vanishes.
+/*
+ * 6. Call overhead: inlined vs cross-TU call vs indirect call. At -O0 nothing is inlined, so the
+ * gap mostly vanishes.
+ * mix_inline is the inlinable version of the kernel; mix_extern lives in kernels.c (another TU).
+ */
 static inline std::uint32_t mix_inline(std::uint32_t acc, std::uint32_t v) { return acc * 31u + v; }
 
+/*
+ * Runs the same 40M-iteration mixing loop through an inlined call, a direct call into another
+ * translation unit, and a volatile function pointer the optimizer cannot see through.
+ */
 static void demo_calls() {
     constexpr std::uint32_t N = 40u * 1000u * 1000u;
     std::uint32_t (*volatile fp)(std::uint32_t, std::uint32_t) = mix_extern;  // volatile: target unknown to the optimizer
@@ -185,7 +239,10 @@ static void demo_calls() {
     finish_group(first);
 }
 
-// 7. Lookup vs compute: a 256-byte table lives in L1; a 64 KB table could evict the data you care about.
+/*
+ * 7. Lookup vs compute: a 256-byte table lives in L1; a 64 KB table could evict the data you care about.
+ * Builds the popcount table at compile time (constexpr, so it can live in flash on an MCU).
+ */
 static constexpr std::array<std::uint8_t, 256> make_popcount_table() {
     std::array<std::uint8_t, 256> t{};
     for (std::size_t i = 0; i < 256; ++i) {
@@ -197,6 +254,11 @@ static constexpr std::array<std::uint8_t, 256> make_popcount_table() {
 }
 static constexpr std::array<std::uint8_t, 256> kPopTable = make_popcount_table();
 
+/*
+ * Counts set bits in 1M random bytes (8 passes) three ways: bit-shift loop, the 256-entry
+ * table, and __builtin_popcount (a library call unless built with -mpopcnt). All three
+ * must agree; the table is usually the clear winner over the loop.
+ */
 static void demo_table() {
     constexpr std::size_t N = 1u << 20;
     std::vector<std::uint8_t> data(N);
@@ -228,6 +290,8 @@ static void demo_table() {
     finish_group(first);
 }
 
+/* Reports the build type (-O0 vs optimized), runs the seven groups, prints the table, exits 0 if
+ * all groups produced identical results. */
 int main() {
 #ifdef __OPTIMIZE__
     std::puts("Build: optimized (-O1 or higher)");

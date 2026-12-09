@@ -1,3 +1,26 @@
+/*
+ * Lab 04 - Ring buffer and SPSC queue.
+ *
+ * Purpose: build the byte FIFO every UART/DMA driver needs. Teaches power-of-two capacity with
+ * mask indexing, free-running head/tail counters (full vs empty without wasting a slot), an
+ * explicit overflow policy (reject vs overwrite), bulk copy across the wrap point, and a
+ * lock-free single-producer/single-consumer queue using C11 atomics (release/acquire). Matters
+ * for ISR-to-main data passing (stability), static memory and O(1) lock-free speed.
+ *
+ * Demos in this file:
+ *   1. demo_basic     - rejects a non-power-of-two capacity, full/empty states, index wrap.
+ *   2. demo_policy    - RB_REJECT keeps the oldest bytes, RB_OVERWRITE keeps the newest.
+ *   3. demo_bulk_wrap - rb_write/rb_read of 12/14 bytes that wrap around the buffer end.
+ *   4. demo_spsc      - producer and consumer pthreads pass 1,000,000 bytes through the queue.
+ *
+ * Run / debug (target lab04_ring_buffer_spsc), from the repo root D:\EmbeddedCCPlusPractise:
+ *   cmake --build --preset debug --target lab04_ring_buffer_spsc
+ *   .\build\debug\labs\lab04-ring-buffer-spsc\lab04_ring_buffer_spsc.exe
+ *
+ * Expected output: exit code 0 and "PASS: no bytes lost or reordered" (received=1000000,
+ * mismatches=0); throughput varies per run. Needs MinGW-w64 with POSIX threads. Debugger: while
+ * stepping demo_basic watch rb.head, rb.tail, rb.head & rb.mask and *rb.buf@8.
+ */
 #define _POSIX_C_SOURCE 200809L
 #include <inttypes.h>
 #include <pthread.h>
@@ -14,12 +37,18 @@
 #define SPSC_CAPACITY 1024u
 #define CHUNK_MAX 64u
 
+/* Prints head/tail counters and derived count, free space, empty/full flags of a ring buffer. */
 static void dump_rb(const char *label, const rb_t *rb)
 {
     printf("  %-22s head=%zu tail=%zu count=%zu space=%zu empty=%d full=%d\n", label, rb->head, rb->tail,
            rb_count(rb), rb_space(rb), rb_is_empty(rb), rb_is_full(rb));
 }
 
+/*
+ * Demo 1: capacity 6 is refused (must be a power of two); capacity 8 uses all 8 slots because
+ * head/tail are free-running counters (full: count=8, 9th put rejected). After 5 gets and 2 puts
+ * head=10, tail=5 but the physical indices are head&mask=2, tail&mask=5, so the data wrapped.
+ */
 static void demo_basic(void)
 {
     uint8_t storage[8];
@@ -48,6 +77,11 @@ static void demo_basic(void)
            rb.tail & rb.mask, rb.mask);
 }
 
+/*
+ * Demo 2: writes 12 bytes into a capacity-8 buffer under each policy. REJECT stores "abcdefgh" and
+ * counts 4 rejected; OVERWRITE ends up holding "efghijkl" and counts 4 overwritten.
+ * Interview point: reject suits commands, overwrite suits logging/sensor streams; count the loss.
+ */
 static void demo_policy(void)
 {
     uint8_t storage[8];
@@ -67,6 +101,11 @@ static void demo_policy(void)
     printf("  REJECT keeps the oldest data (commands), OVERWRITE keeps the newest (sensor/log data).\n");
 }
 
+/*
+ * Demo 3: in a 16-byte buffer, write 12, read 10, then write 12 more: the second write starts at
+ * index 12 (4 bytes at the end, 8 at the start), i.e. at most two memcpy calls. Reading back 14
+ * bytes must return 10, 11 then the 12 input bytes in order. Interview point: the wrap point.
+ */
 static void demo_bulk_wrap(void)
 {
     uint8_t storage[16];
@@ -90,6 +129,7 @@ static void demo_bulk_wrap(void)
     printf("  read %zu bytes in order across the wrap: %s\n", n, ok ? "ok" : "MISMATCH");
 }
 
+/* Shared by the SPSC threads; each side owns its own ctx, only the queue and flag are shared. */
 typedef struct {
     spsc_t *q;
     atomic_bool *producer_done;
@@ -97,13 +137,19 @@ typedef struct {
     size_t received;
 } thread_ctx_t;
 
-/* Both sides regenerate the same pseudo-random byte stream, so order and content are verifiable. */
+/* Both sides regenerate the same pseudo-random byte stream, so order and content are verifiable.
+ * Simple LCG (Numerical Recipes constants); the high byte of the state is the output. */
 static uint8_t next_byte(uint32_t *state)
 {
     *state = *state * 1664525u + 1013904223u;
     return (uint8_t)(*state >> 24);
 }
 
+/*
+ * Producer thread (the only writer of the queue head): sends TOTAL_BYTES in random chunks of
+ * 1..CHUNK_MAX bytes. A partial or zero write (queue full) is retried with sched_yield, so
+ * nothing is dropped. Finally publishes producer_done with a release store.
+ */
 static void *producer_main(void *arg)
 {
     thread_ctx_t *ctx = arg;
@@ -132,6 +178,11 @@ static void *producer_main(void *arg)
     return NULL;
 }
 
+/*
+ * Consumer thread (the only reader, owns the queue tail): reads random-sized chunks, compares each
+ * byte with the regenerated stream and counts mismatches. It stops once the producer is done
+ * (acquire load, pairs with the producer's release store) and the queue is empty.
+ */
 static void *consumer_main(void *arg)
 {
     thread_ctx_t *ctx = arg;
@@ -158,6 +209,7 @@ static void *consumer_main(void *arg)
     return NULL;
 }
 
+/* Wall-clock time in seconds (C11 timespec_get), used to measure the SPSC transfer. */
 static double now_s(void)
 {
     struct timespec ts;
@@ -165,6 +217,12 @@ static double now_s(void)
     return (double)ts.tv_sec + (double)ts.tv_nsec * 1e-9;
 }
 
+/*
+ * Demo 4: starts a consumer and a producer thread on a 1024-byte lock-free SPSC queue, joins
+ * both, and checks received == TOTAL_BYTES, no mismatches and an empty queue. Prints throughput.
+ * Interview point: release/acquire on head/tail gives safe hand-off without locks or volatile.
+ * Returns 0 on PASS, 1 on failure (init, thread creation, or lost/reordered bytes).
+ */
 static int demo_spsc(void)
 {
     static uint8_t storage[SPSC_CAPACITY];
@@ -197,6 +255,7 @@ static int demo_spsc(void)
     return ok ? 0 : 1;
 }
 
+/* Runs the three single-threaded demos, then the SPSC thread test (its result is the exit code). */
 int main(void)
 {
     demo_basic();
